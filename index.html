@@ -568,7 +568,12 @@ h1 { font-size:clamp(2.15rem,4.5vw,2.8rem); }
 const Market = (() => {
   const SIDES = ['A','B','C','D'];
   const MAX_POOL = 99999999999999;
-  const status = event => event.outcome ? 'resolved' : event.closedAt ? 'closed' : 'open';
+  // A scheduled deadline is exclusive. A manual close may lock betting sooner.
+  function status(event, now=Date.now()) {
+    if (event.outcome) return 'resolved';
+    if (event.closedAt || (event.closesAt && now >= Date.parse(event.closesAt))) return 'closed';
+    return 'open';
+  }
   const sides = event => SIDES.filter(key => Object.hasOwnProperty.call(event.choices,key));
   const total = pools => Object.values(pools).reduce((sum,value)=>sum+value,0);
   function shares(pools) {
@@ -578,11 +583,11 @@ const Market = (() => {
 
   const defaults = [
     {id:'situationships-2027',title:'How many situationships will Maggie have in 2027?',
-     options:['0','1','2','3+'],
+     closesAt:'2028-01-01T00:00:00-08:00',options:['0','1','2','3+'],
      rules:'Count distinct people Maggie confirms she had a mutual, undefined romantic relationship with at any point in 2027. Count each person once, including relationships already underway on January 1. A single date or flirting alone does not count. Resolve to 3+ for three or more. Void if the count cannot be verified.'},
     {id:'maggies-return',title:'When will Maggie come back?',
-     options:['Before Feb 2027','Feb – May 2027','June 2027 or later'],
-     rules:'Use Maggie’s first in-person return after this market opens, as confirmed by the organizer. Use the local arrival date. The middle option covers February 1 through May 31, 2027, inclusive. Plans and bookings do not count. Void if a return cannot be verified.'}
+     options:['Before Mar 2027','Mar – May 2027','June 2027 or later'],
+     rules:'Use Maggie’s first in-person return after this market opens, as confirmed by the organizer. Use the local arrival date. The middle option covers March 1 through May 31, 2027, inclusive. Plans and bookings do not count. Void if a return cannot be verified.'}
   ];
 
   function eventFields(input) {
@@ -601,7 +606,7 @@ const Market = (() => {
   }
 
   function newEvent(input, id, now=Date.now()) {
-    return {id,...eventFields(input),currency:'CNY',openedAt:new Date(now).toISOString(),closedAt:'',outcome:'',
+    return {id,...eventFields(input),currency:'CNY',openedAt:new Date(now).toISOString(),closesAt:defaults.find(seed=>seed.id===id)?.closesAt || '',closedAt:'',outcome:'',
       showBettors:true,minBetCents:1000,maxBetCents:20000,bets:[],removedBets:[],ledger:{}};
   }
 
@@ -709,7 +714,8 @@ const Market = (() => {
 
 
   function marketSummary(event, names, organizer, now, speakerKey) {
-    const {id,title,choices,openedAt,closedAt,outcome,rules,showBettors,minBetCents,maxBetCents} = event;
+    const {id,title,choices,openedAt,closesAt='',outcome,rules,showBettors,minBetCents,maxBetCents} = event;
+    const closedAt=event.closedAt || (closesAt && now>=Date.parse(closesAt) ? closesAt : '');
     const pools = Object.fromEntries(sides(event).map(key=>[key,0]));
     const log = [];
     const history = [{at:openedAt, values:shares(pools)}];
@@ -731,7 +737,7 @@ const Market = (() => {
       pools[entry.side] += entry.action === 'Added' ? entry.cents : -entry.cents;
       history.push({at:entry.at, values:shares(pools)});
     }
-    return {id,title,category:id==='situationships-2027'?'Relationships':id==='maggies-return'?'Travel':'Prediction',currency:'CNY',choices,openedAt,closedAt,outcome,rules,showBettors,minBetCents,maxBetCents,
+    return {id,title,category:id==='situationships-2027'?'Relationships':id==='maggies-return'?'Travel':'Prediction',currency:'CNY',choices,openedAt,closesAt,closedAt,outcome,rules,showBettors,minBetCents,maxBetCents,
       pools,history,bettorCount:byUser.size,bettors:visible ? [...byUser.values()] : null,
       log:visible ? log.reverse() : []};
   }
@@ -847,7 +853,7 @@ const Market = (() => {
       return { event, showBettors: input.showBettors };
     }
     if (action === 'close') {
-      if (!event || status(event) !== 'open') throw new Error('This market is already closed.');
+      if (!event || status(event, now) !== 'open') throw new Error('This market is already closed.');
       return { event, closedAt:new Date(now).toISOString() };
     }
     if (action === 'resolve') {
@@ -1080,7 +1086,16 @@ const Market = (() => {
   const choice = (event, side) => html(event.choices[side]);
   const pool = event => Market.total(event.pools);
   const share = (event, side) => percentText(Market.shares(event.pools)[side]);
-  const closingLabel = event => event.closedAt ? 'Closed ' + date(event.closedAt,true) : 'Manual close';
+  function closingLabel(event) {
+    if (event.closedAt || Market.status(event)==='closed') return 'Closed ' + date(event.closedAt || event.closesAt,true);
+    if (!event.closesAt) return 'Manual close';
+    const cutoff=Date.parse(event.closesAt);
+    if (new Date(cutoff).toISOString().endsWith('T08:00:00.000Z')) {
+      const day=new Intl.DateTimeFormat('en-US',{...pst,year:'numeric'}).format(cutoff-1);
+      return 'Closes at the end of '+day+' PST';
+    }
+    return 'Closes '+date(event.closesAt,true);
+  }
   const outcomeLabel = (event,result) => result === 'VOID' ? 'Voided' : choice(event,result) + ' won';
   function trades(event) {
     return '<div class="trade">' + Market.sides(event).map(side => `
@@ -1094,7 +1109,7 @@ const Market = (() => {
     return `<div class="chart ${extra}">
       <div class="chart-readout">${legend}</div>
       <canvas tabindex="0" data-chart="${html(event.id)}" role="img" aria-label="Pool share by trade. Use arrow keys to inspect history."></canvas>
-      <div class="chart-dates"><span>Opening</span><span>${event.closedAt ? 'Close' : 'Now'}</span></div>
+      <div class="chart-dates"><span>Opening</span><span>${Market.status(event)==='open' ? 'Now' : 'Close'}</span></div>
       <div class="chart-note">${pool(event) ? 'Pool share by trade · Hover for times in PST' : 'Equal starting split · No active bets'}</div>
     </div>`;
   }
@@ -1573,7 +1588,7 @@ const Market = (() => {
         <svg aria-hidden="true" viewBox="0 0 144 132"><use href="#art-${kind}"/></svg>
       </a>
       <div class="card-body">
-        <div class="card-meta"><span>${amount(pool(event),event,true)} pool</span><span>${event.bettorCount} ${event.bettorCount===1?'bettor':'bettors'}</span>${chatButton(event)}</div>
+        <div class="card-meta"><span>${amount(pool(event),event,true)} pool</span><span>${event.bettorCount} ${event.bettorCount===1?'bettor':'bettors'}</span>${open && event.closesAt ? `<span class="schedule">${closingLabel(event)}</span>` : ''}${chatButton(event)}</div>
         ${open ? trades(event) : `<p class="result-value" data-outcome="${html(event.outcome)}">${event.outcome ? outcomeLabel(event,event.outcome) : 'Betting closed'}</p>`}
         <a class="market-more" href="${link}">View market <span aria-hidden="true">→</span></a>
       </div></article>`;
